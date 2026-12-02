@@ -1172,10 +1172,12 @@ SUB OnHello (msg AS Object)
     player(p).color = d.col
     player(p).size = d.sz
 
-    IF isNew THEN
+    'rep = 1 means an existing player is introducing themselves to us after
+    'we joined, so only a broadcast HELLO (rep = 0) is a player joining
+    IF isNew AND d.rep = 0 THEN
         addWarning player(p).name + " joined the game."
         'introduce ourselves to the newcomer (only they get it)
-        IF d.rep = 0 THEN sendHello msg.cid
+        sendHello msg.cid
     END IF
 END SUB
 
