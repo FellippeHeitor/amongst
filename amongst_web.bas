@@ -6,8 +6,7 @@
 
 IMPORT GXS FROM "https://gxapi.boxgaming.co/v0/gxs.bas"
 
-'no OPTION _EXPLICIT: QBJS applies it to the imported GXS library too,
-'which uses undeclared variables and then fails to compile
+OPTION _EXPLICIT
 
 DIM SHARED gameVersion AS INTEGER
 'this is to be increased everytime the client
