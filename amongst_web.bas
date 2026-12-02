@@ -1,8 +1,13 @@
 'Amongst - QBJS (browser) port of amongst.bas
-'Step 1: single player, no networking.
-'Run it at qbjs.org, or locally with the QBJS web server.
+'Run it at qbjs.org, or locally with the QBJS web server (http://localhost:8080).
+'Online play goes through GXS, boxgaming's hosted game server:
+'https://github.com/boxgaming/gx-server
+'GXS only answers pages served from qbjs.org, boxgaming.github.io or localhost:8080.
 
-OPTION _EXPLICIT
+IMPORT GXS FROM "https://gxapi.boxgaming.co/v0/gxs.bas"
+
+'no OPTION _EXPLICIT: QBJS applies it to the imported GXS library too,
+'which uses undeclared variables and then fails to compile
 
 DIM SHARED gameVersion AS INTEGER
 'this is to be increased everytime the client
@@ -13,12 +18,25 @@ CONST True = -1, False = 0
 CONST mode_freeplay = 0
 CONST mode_onlineclient = 1
 
+'GXS message types (1-1000 are reserved by GXS)
+CONST GAME_NAME = "Amongst"
+CONST MSG_HELLO = 1001 'name, color, size, position and version; sent on joining and on changes
+CONST MSG_POS = 1002
+CONST MSG_CHAT = 1003
+CONST MSG_SHOOT = 1004
+CONST MSG_REJECT = 1005 'host -> client: version mismatch or game full
+CONST net_idle = 0, net_connecting = 1, net_connected = 2
+CONST connectTimeout = 10
+CONST dataSendThreshold = .5
+CONST gameListRefresh = 5
+
 CONST windowWidth = 800
 CONST windowHeight = 600
 CONST maxLines = 4 'dialog lines (global: QBJS sets up STATIC arrays before local CONSTs)
 
 TYPE gameObject 'not "object": QBJS has a built-in Object type
     name AS STRING
+    cid AS STRING 'GXS client id (players only)
     handle AS LONG
     x AS SINGLE
     prevX AS SINGLE
@@ -59,7 +77,10 @@ END TYPE
 REDIM SHARED ui(1 TO 1) AS gameObject, mouseDownOn AS INTEGER, uiClicked AS _BYTE
 DIM SHARED mouseIsDown AS _BYTE, mouseDownX AS INTEGER, mouseDownY AS INTEGER
 DIM SHARED mb1 AS _BYTE, mb2 AS _BYTE, mx AS INTEGER, my AS INTEGER
-REDIM SHARED serverList(0) AS gameObject, mouseWheel AS INTEGER
+DIM SHARED mouseWheel AS INTEGER
+REDIM SHARED openGames(0) AS gameObject 'text = session id, name = description, id = player count
+DIM SHARED netState AS INTEGER, netStart AS SINGLE, netLeaving AS _BYTE
+DIM SHARED netLostReason$
 DIM SHARED focus AS INTEGER
 DIM SHARED mainWindow AS LONG, mapImage AS LONG, worldMapImage AS LONG
 DIM SHARED settingsScreenImage AS LONG, dialogImage AS LONG, chatLogImage AS LONG
@@ -81,7 +102,7 @@ DIM idSet AS _BYTE, shipMovement AS _BYTE
 DIM myMessage$, char$, tooFast AS _BYTE
 
 DIM target AS INTEGER
-DIM score AS LONG
+DIM SHARED score AS LONG
 DIM i AS LONG
 DIM x AS SINGLE, y AS SINGLE
 
@@ -91,7 +112,17 @@ _TITLE "Amongst"
 _PRINTMODE _KEEPBACKGROUND
 'no _CONTROLCHR OFF: in QBJS it makes CHR$(8), CHR$(13) and CHR$(27) return CP437 glyphs, breaking INKEY$ checks
 
-readServerList
+GXS.RegisterEvent GXS.HOST_GAME, @OnHostGame
+GXS.RegisterEvent GXS.JOIN_GAME, @OnJoinGame
+GXS.RegisterEvent GXS.CLIENT_DISCONNECTED, @OnPlayerLeft
+GXS.RegisterEvent GXS.HOST_DISCONNECTED, @OnPlayerLeft
+GXS.RegisterEvent GXS.ERROR, @OnNetError 'GXS also routes connection close here
+GXS.RegisterEvent MSG_HELLO, @OnHello
+GXS.RegisterEvent MSG_POS, @OnPos
+GXS.RegisterEvent MSG_CHAT, @OnChat
+GXS.RegisterEvent MSG_SHOOT, @OnShoot
+GXS.RegisterEvent MSG_REJECT, @OnReject
+
 restoreColors
 generateImages
 
@@ -140,9 +171,14 @@ DO
 
     chatOpen = False
     myMessage$ = ""
-    'single player only for now (networking comes in a later step)
+    score = 0
+    FOR i = 1 TO UBOUND(player)
+        player(i).state = False
+        player(i).cid = ""
+    NEXT
     idSet = True
     me = 1
+    IF mode = mode_onlineclient THEN player(me).cid = GXS.ClientId
     player(me).name = userName$
     player(me).x = _WIDTH / 2 + COS(RND * _PI) * (RND * 100)
     player(me).y = _HEIGHT / 2 + SIN(RND * _PI) * (RND * 100)
@@ -151,13 +187,19 @@ DO
     player(me).state = True
     player(me).color = userColor%
     player(me).size = 15
+    player(me).stateSent = 0
+
+    IF mode = mode_onlineclient THEN sendHello ""
 
     DIM rx, ry, rr
+    'QBJS resets a DIM every time it runs, so anything that must survive
+    'between frames is declared here, outside the game loop
+    DIM shipFlotation AS SINGLE, shipFloatAmplitude AS SINGLE
+    DIM targetAnimation AS SINGLE, lastShot AS SINGLE, lastSentChat AS SINGLE
 
     DO
         CLS
 
-        DIM shipFlotation AS SINGLE, shipFloatAmplitude AS SINGLE
         IF shipMovement THEN
             shipFlotation = shipFlotation + .05
             IF shipFlotation > _PI(2) THEN shipFlotation = shipFlotation - _PI(2)
@@ -165,6 +207,22 @@ DO
         END IF
 
         _PUTIMAGE (camera.x + COS(shipFlotation) * shipFloatAmplitude, camera.y + SIN(shipFlotation) * shipFloatAmplitude), mapImage
+
+        IF mode = mode_onlineclient THEN
+            IF LEN(netLostReason$) THEN
+                setError netLostReason$, 4
+                netLostReason$ = ""
+                leaveOnlineGame
+                EXIT DO
+            END IF
+
+            IF timeElapsedSince(player(me).stateSent) > dataSendThreshold OR player(me).xv <> player(me).prevX OR player(me).yv <> player(me).prevY THEN
+                player(me).prevX = player(me).xv
+                player(me).prevY = player(me).yv
+                player(me).stateSent = TIMER
+                sendPos
+            END IF
+        END IF
 
         IF playerSpeed < minSpeed THEN playerSpeed = minSpeed
         IF playerSpeed > maxSpeed THEN playerSpeed = maxSpeed
@@ -210,6 +268,12 @@ DO
 
         COLOR _RGB32(255)
         DIM m$
+        IF mode = mode_onlineclient THEN
+            _FONT 16
+            m$ = LTRIM$(STR$(countPlayers)) + "/" + LTRIM$(STR$(UBOUND(player)))
+            _PRINTSTRING ((_WIDTH - _PRINTWIDTH(m$)) / 2, _HEIGHT - _FONTHEIGHT), m$
+            _FONT 8
+        END IF
 
         target = 0
         DIM testDist AS SINGLE, closest AS SINGLE
@@ -226,7 +290,6 @@ DO
         NEXT
 
         IF target THEN
-            DIM targetAnimation AS SINGLE
             targetAnimation = targetAnimation - .1
             IF targetAnimation < 0 THEN targetAnimation = 5
 
@@ -265,18 +328,16 @@ DO
         NEXT
 
         IF _KEYDOWN(keySPACE) AND chatOpen = False THEN
-            DIM lastShot AS SINGLE
             IF target > 0 THEN
                 IF timeElapsedSince(lastShot) > .5 THEN
                     lastShot = TIMER
                     score = score + 100
-                    addParticles "explosion", player(target).x, player(target).y, 0, 0, 0, 5, 0, _RGB32(255), .3
-                    addParticles "explosion", player(target).x, player(target).y, 0, 0, 0, 100, 0, colors(player(target).color).value, .3
-
-                    radians = _ATAN2(player(target).y - player(me).y, player(target).x - player(me).x)
-                    FOR i = 1 TO 20
-                        addParticles "projectile", player(me).x + COS(radians) * i, player(me).y + SIN(radians) * i, COS(radians) * 5, SIN(radians) * 5, 2, 1, .5, colors(player(me).color).value, 0
-                    NEXT
+                    IF mode = mode_onlineclient THEN
+                        DIM shot AS Object
+                        shot.tgt = player(target).cid
+                        GXS.SendMessage MSG_SHOOT, shot, ""
+                    END IF
+                    shootEffect me, target
                 END IF
             END IF
         END IF
@@ -367,21 +428,28 @@ DO
                             myMessage$ = LEFT$(myMessage$, LEN(myMessage$) - 1)
                         END IF
                     CASE CHR$(13)
-                        DIM lastSentChat AS SINGLE
                         IF myMessage$ = ">reset" THEN
                             player(me).size = 15
+                            IF mode = mode_onlineclient THEN sendHello ""
                             myMessage$ = ""
                             chatOpen = False
                         ELSEIF myMessage$ = ">big" THEN
                             player(me).size = 25
+                            IF mode = mode_onlineclient THEN sendHello ""
                             myMessage$ = ""
                             chatOpen = False
                         ELSEIF myMessage$ = ">quit" THEN
+                            IF mode = mode_onlineclient THEN leaveOnlineGame
                             EXIT DO
                         ELSE
                             IF LEN(myMessage$) > 0 THEN 'AND timeElapsedSince(lastSentChat) > messageSpeed THEN
                                 lastSentChat = TIMER
                                 addMessageToChat me, myMessage$
+                                IF mode = mode_onlineclient THEN
+                                    DIM chatMsg AS Object
+                                    chatMsg.txt = myMessage$
+                                    GXS.SendMessage MSG_CHAT, chatMsg, ""
+                                END IF
                                 myMessage$ = ""
                                 'ELSEIF LEN(myMessage$) > 0 AND timeElapsedSince(lastSentChat) < messageSpeed THEN
                                 '    tooFast = True
@@ -787,22 +855,6 @@ SUB restoreColors
     NEXT
 END SUB
 
-SUB readServerList
-    RESTORE serverList
-    DIM i AS INTEGER, total AS INTEGER
-    READ total
-    REDIM serverList(1 TO total) AS gameObject
-    FOR i = 1 TO total 'QBJS re-evaluates the loop limit, so FOR i = 1 TO i never ends
-        READ serverList(i).text, serverList(i).name, serverList(i).x, serverList(i).y
-    NEXT
-
-    serverList:
-    DATA 3
-    DATA "spriggsyspriggs.ddns.net","North America",145,105
-    DATA "alephc.xyz","Australia",662,270
-    DATA "187.94.219.178","Brazil",240,233
-END SUB
-
 SUB intro
 
 END SUB
@@ -812,17 +864,22 @@ SUB settingsScreen
     DIM x AS INTEGER, y AS INTEGER
     DIM text AS STRING
     DIM dummyPlayer AS gameObject
+    DIM uiBase AS INTEGER, lastRefresh AS SINGLE
+    DIM shipFlotation AS SINGLE, shipFloatAmplitude AS SINGLE 'outside the loop: QBJS resets a DIM each time it runs
 
     CONST mapX = 0, mapY = 240
 
     settingsScreenSetUi dummyPlayer
+    uiBase = UBOUND(ui)
+    REDIM openGames(0) AS gameObject
+    refreshGameList uiBase
+    lastRefresh = TIMER
 
     DO
-        IF errorDialog.state = False THEN
+        IF errorDialog.state = False AND netState = net_idle THEN
             uiCheck
         END IF
 
-        DIM shipFlotation AS SINGLE, shipFloatAmplitude AS SINGLE
         shipFlotation = shipFlotation + .05
         IF shipFlotation > _PI(2) THEN shipFlotation = shipFlotation - _PI(2)
         shipFloatAmplitude = 1.5
@@ -851,19 +908,13 @@ SUB settingsScreen
             END IF
         NEXT
 
-        DIM targetAnimation AS SINGLE
-        targetAnimation = targetAnimation + .25
-        IF targetAnimation > 25 THEN targetAnimation = 0
-
-        FOR i = 1 TO UBOUND(serverList)
-            x = serverList(i).x + mapX
-            y = serverList(i).y + mapY
-            CircleFill x, y, 5 + targetAnimation, _RGB32(255, 0, 0, map(targetAnimation, 0, 25, 255, 0))
-        NEXT
+        _PUTIMAGE (mapX, mapY), worldMapImage
 
         uiDisplay
 
-        _PUTIMAGE (mapX, mapY), worldMapImage
+        IF UBOUND(openGames) = 0 THEN
+            printOutline 300, 282, "No open games right now. Host one!", _RGB32(255), _RGB32(0)
+        END IF
 
         COLOR _RGB32(255)
 
@@ -873,20 +924,37 @@ SUB settingsScreen
                     dummyPlayer.color = CVI(RIGHT$(ui(mouseDownOn).name, 2))
                 CASE "freeplay"
                     mode = mode_freeplay
-                    userName$ = dummyPlayer.name
-                    IF userName$ = "" THEN userName$ = "Player"
-                    userColor% = dummyPlayer.color
+                    acceptSettings dummyPlayer
                     EXIT SUB
-                CASE "server"
-                    'TODO: online play (GXS) comes in a later step
-                    setError "Online play isn't available in the browser version yet.", 3
+                CASE "host"
+                    acceptSettings dummyPlayer
+                    startConnecting
+                    GXS.HostGame GAME_NAME, userName$ + "'s game"
+                CASE "game"
+                    acceptSettings dummyPlayer
+                    startConnecting
+                    GXS.JoinGame openGames(CVI(RIGHT$(ui(mouseDownOn).name, 2))).text, userName$
             END SELECT
             uiClicked = False
         END IF
 
-        IF errorDialog.state THEN
+        IF netState = net_connecting THEN
+            dialog "Connecting to the game server..."
+            IF timeElapsedSince(netStart) > connectTimeout THEN
+                leaveOnlineGame
+                setError "No response from the game server.", 3
+            END IF
+        ELSEIF netState = net_connected THEN
+            mode = mode_onlineclient
+            EXIT SUB
+        ELSEIF errorDialog.state THEN
             showError
         ELSE
+            IF timeElapsedSince(lastRefresh) > gameListRefresh THEN
+                refreshGameList uiBase
+                lastRefresh = TIMER
+            END IF
+
             'only get input if no dialog is being presented
             DIM char$
             char$ = INKEY$
@@ -907,13 +975,17 @@ SUB settingsScreen
     LOOP
 END SUB
 
+SUB acceptSettings (dummyPlayer AS gameObject)
+    userName$ = dummyPlayer.name
+    IF userName$ = "" THEN userName$ = "Player"
+    userColor% = dummyPlayer.color
+END SUB
+
 SUB settingsScreenSetUi (dummyPlayer AS gameObject)
     DIM i AS LONG
     DIM x AS INTEGER, y AS INTEGER
     DIM item AS LONG, itemX AS INTEGER, itemY AS INTEGER
     DIM text$
-
-    CONST mapX = 0, mapY = 240
 
     uiReset
 
@@ -933,16 +1005,6 @@ SUB settingsScreenSetUi (dummyPlayer AS gameObject)
         item = addUiItem("color." + LCASE$(colors(i).name) + "." + MKI$(i), itemX + (colorPickerSquareSize * (x - 1)), itemY + (colorPickerSquareSize * (y - 1)), colorPickerSquareSize - 2, colorPickerSquareSize - 2)
         ui(item).color = colors(i).value
         ui(item).fgColor = _RGB32(255)
-        ui(item).state = True
-    NEXT
-
-    'server locations
-    CONST mapLocationsPickerSize = 16
-    FOR i = 1 TO UBOUND(serverList)
-        itemX = mapX + serverList(i).x - mapLocationsPickerSize / 2
-        itemY = mapY + serverList(i).y - mapLocationsPickerSize / 2
-        item = addUiItem("server." + LCASE$(serverList(i).name) + "." + MKI$(i), itemX, itemY, mapLocationsPickerSize, mapLocationsPickerSize)
-        ui(item).color = _RGB32(105, 200, 50)
         ui(item).state = True
     NEXT
 
@@ -975,8 +1037,8 @@ SUB settingsScreenSetUi (dummyPlayer AS gameObject)
     ui(item).color = _RGB32(200)
     ui(item).fgColor = _RGB32(0)
 
-    item = addUiItem("serverlabel", 0, 0, 0, 0)
-    ui(item).text = "Play online - Choose a server"
+    item = addUiItem("onlinelabel", 0, 0, 0, 0)
+    ui(item).text = "Play online - Host a game or join one"
     ui(item).w = _PRINTWIDTH(ui(item).text) + 30
     ui(item).h = _FONTHEIGHT * 2
     ui(item).x = (_WIDTH - ui(item).w) / 2
@@ -984,12 +1046,256 @@ SUB settingsScreenSetUi (dummyPlayer AS gameObject)
     ui(item).color = _RGB32(200)
     ui(item).fgColor = _RGB32(0)
 
+    text$ = "Host a game"
+    item = addUiItem("host.", 60, 270, _PRINTWIDTH(text$) + 30, _FONTHEIGHT * 2)
+    ui(item).text = text$
+    ui(item).color = _RGB32(105, 200, 50)
+    ui(item).fgColor = _RGB32(0)
+    ui(item).state = True
+
     dummyPlayer.x = 100
     dummyPlayer.y = 120
     dummyPlayer.size = 15
     IF userColor% > 0 THEN dummyPlayer.color = userColor% ELSE dummyPlayer.color = 1
     dummyPlayer.name = "Player 1"
     IF LEN(userName$) > 0 THEN dummyPlayer.name = userName$
+END SUB
+
+SUB refreshGameList (uiBase AS INTEGER)
+    'asks GXS for open Amongst sessions and rebuilds the join buttons
+    CONST maxListed = 7
+    DIM i AS INTEGER, total AS INTEGER, item AS LONG
+    DIM results(0) AS Object
+
+$IF JAVASCRIPT THEN
+    try {
+$END IF
+    GXS.FindGames GAME_NAME, results()
+$IF JAVASCRIPT THEN
+    } catch (e) { console.log("Amongst: could not list games", e); }
+$END IF
+
+    total = UBOUND(results)
+    IF total > maxListed THEN total = maxListed
+    REDIM openGames(total) AS gameObject
+    FOR i = 1 TO total
+        openGames(i).text = results(i).sid
+        openGames(i).name = results(i).desc
+        openGames(i).id = results(i).clients
+    NEXT
+
+    REDIM _PRESERVE ui(1 TO uiBase) AS gameObject
+    IF focus > uiBase THEN focus = 0
+    IF mouseDownOn > uiBase THEN mouseDownOn = 0: uiClicked = False
+    FOR i = 1 TO total
+        item = addUiItem("game." + MKI$(i), 300, 270 + (i - 1) * 40, 440, _FONTHEIGHT * 2)
+        ui(item).text = "Join " + openGames(i).name + " (" + LTRIM$(STR$(openGames(i).id)) + "/10)"
+        ui(item).color = _RGB32(200)
+        ui(item).fgColor = _RGB32(0)
+        ui(item).state = True
+    NEXT
+END SUB
+
+'--- networking (GXS) --------------------------------------------------------
+
+SUB startConnecting
+    netLeaving = False
+    netLostReason$ = ""
+    netState = net_connecting
+    netStart = TIMER
+END SUB
+
+SUB leaveOnlineGame
+    netLeaving = True 'GXS reports our own disconnect as an error; ignore it
+    IF netState <> net_idle THEN GXS.LeaveGame
+    netState = net_idle
+    mode = mode_freeplay
+END SUB
+
+SUB OnHostGame (msg AS Object)
+    IF netState = net_connecting THEN netState = net_connected
+END SUB
+
+SUB OnJoinGame (msg AS Object)
+    'sent to the player who joined and to the host; the host learns about
+    'the new player from their HELLO instead
+    IF GXS.IsHost = 0 AND netState = net_connecting THEN netState = net_connected
+END SUB
+
+SUB OnNetError (msg AS Object)
+    IF netLeaving THEN EXIT SUB
+    IF netState = net_connecting THEN
+        netState = net_idle
+        setError "Could not connect to the game server.", 3
+    ELSEIF netState = net_connected THEN
+        netLostReason$ = "Connection to the game server was lost."
+    END IF
+END SUB
+
+SUB OnPlayerLeft (msg AS Object)
+    DIM p AS INTEGER
+    p = findPlayer(msg.cid)
+    IF p > 0 THEN
+        addWarning player(p).name + " left the game."
+        player(p).state = False
+        player(p).cid = ""
+    END IF
+END SUB
+
+SUB OnHello (msg AS Object)
+    DIM d AS Object, p AS INTEGER, isNew AS _BYTE
+    IF msg.cid = GXS.ClientId OR netState <> net_connected THEN EXIT SUB
+    d = msg.data
+
+    p = findPlayer(msg.cid)
+    IF p = 0 THEN
+        IF GXS.IsHost THEN
+            IF d.ver <> gameVersion THEN
+                rejectPlayer msg.cid, "This game runs a different version of Amongst."
+                EXIT SUB
+            END IF
+            IF countPlayers >= UBOUND(player) THEN
+                rejectPlayer msg.cid, "That game is full."
+                EXIT SUB
+            END IF
+        END IF
+        p = addPlayer(msg.cid)
+        IF p = 0 THEN EXIT SUB
+        isNew = True
+        player(p).x = d.px
+        player(p).y = d.py
+        player(p).nextX = d.px
+        player(p).nextY = d.py
+    END IF
+
+    player(p).name = d.nm
+    player(p).color = d.col
+    player(p).size = d.sz
+
+    IF isNew THEN
+        addWarning player(p).name + " joined the game."
+        'introduce ourselves to the newcomer (only they get it)
+        IF d.rep = 0 THEN sendHello msg.cid
+    END IF
+END SUB
+
+SUB OnPos (msg AS Object)
+    DIM d AS Object, p AS INTEGER
+    IF msg.cid = GXS.ClientId THEN EXIT SUB
+    p = findPlayer(msg.cid)
+    IF p = 0 THEN EXIT SUB
+    d = msg.data
+    player(p).nextX = d.px
+    player(p).nextY = d.py
+    player(p).xv = d.vx
+    player(p).yv = d.vy
+END SUB
+
+SUB OnChat (msg AS Object)
+    DIM d AS Object, p AS INTEGER
+    IF msg.cid = GXS.ClientId THEN EXIT SUB
+    p = findPlayer(msg.cid)
+    IF p = 0 THEN EXIT SUB
+    d = msg.data
+    hasUnreadMessages = True
+    addMessageToChat p, d.txt
+END SUB
+
+SUB OnShoot (msg AS Object)
+    DIM d AS Object, shooter AS INTEGER, target AS INTEGER
+    IF msg.cid = GXS.ClientId THEN EXIT SUB
+    shooter = findPlayer(msg.cid)
+    IF shooter = 0 THEN EXIT SUB
+    d = msg.data
+    IF d.tgt = GXS.ClientId THEN
+        target = me
+        score = score - 100
+    ELSE
+        target = findPlayer(d.tgt)
+    END IF
+    IF target = 0 THEN EXIT SUB
+    shootEffect shooter, target
+END SUB
+
+SUB OnReject (msg AS Object)
+    DIM d AS Object
+    d = msg.data
+    netLostReason$ = d.txt
+END SUB
+
+SUB sendHello (toCid$)
+    'toCid$ = "" sends to everyone; replies to a newcomer go only to them
+    DIM m AS Object
+    m.nm = player(me).name
+    m.col = player(me).color
+    m.sz = player(me).size
+    m.px = player(me).x
+    m.py = player(me).y
+    m.ver = gameVersion
+    IF LEN(toCid$) THEN m.rep = 1 ELSE m.rep = 0
+    GXS.SendMessage MSG_HELLO, m, toCid$
+END SUB
+
+SUB sendPos
+    'like the native client: send a position predicted 50 frames ahead
+    DIM m AS Object
+    m.px = player(me).x + 50 * player(me).xv
+    m.py = player(me).y + 50 * player(me).yv
+    m.vx = player(me).xv
+    m.vy = player(me).yv
+    GXS.SendMessage MSG_POS, m, ""
+END SUB
+
+SUB rejectPlayer (cid$, reason$)
+    DIM m AS Object
+    m.txt = reason$
+    GXS.SendMessage MSG_REJECT, m, cid$
+END SUB
+
+FUNCTION findPlayer% (cid$)
+    DIM i AS INTEGER
+    findPlayer% = 0
+    IF LEN(cid$) = 0 THEN EXIT FUNCTION
+    FOR i = 1 TO UBOUND(player)
+        IF player(i).state = True AND player(i).cid = cid$ THEN
+            findPlayer% = i
+            EXIT FUNCTION
+        END IF
+    NEXT
+END FUNCTION
+
+FUNCTION addPlayer% (cid$)
+    DIM i AS INTEGER
+    addPlayer% = 0
+    FOR i = 1 TO UBOUND(player)
+        IF i <> me AND player(i).state = False THEN
+            player(i).cid = cid$
+            player(i).state = True
+            player(i).xv = 0
+            player(i).yv = 0
+            addPlayer% = i
+            EXIT FUNCTION
+        END IF
+    NEXT
+END FUNCTION
+
+FUNCTION countPlayers%
+    DIM i AS INTEGER, total AS INTEGER
+    FOR i = 1 TO UBOUND(player)
+        IF player(i).state = True THEN total = total + 1
+    NEXT
+    countPlayers% = total
+END FUNCTION
+
+SUB shootEffect (shooter AS INTEGER, target AS INTEGER)
+    DIM i AS INTEGER, radians AS SINGLE
+    addParticles "explosion", player(target).x, player(target).y, 0, 0, 0, 5, 0, _RGB32(255), .3
+    addParticles "explosion", player(target).x, player(target).y, 0, 0, 0, 100, 0, colors(player(target).color).value, .3
+
+    radians = _ATAN2(player(target).y - player(shooter).y, player(target).x - player(shooter).x)
+    FOR i = 1 TO 20
+        addParticles "projectile", player(shooter).x + COS(radians) * i, player(shooter).y + SIN(radians) * i, COS(radians) * 5, SIN(radians) * 5, 2, 1, .5, colors(player(shooter).color).value, 0
+    NEXT
 END SUB
 
 SUB uiCheck

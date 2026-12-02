@@ -6,6 +6,7 @@ A small online multiplayer game written in QB64. Players walk crewmate-style cha
 
 - `amongst.bas`: the game. An 800×600 window; all graphics are drawn in code (`generateImages`). It has a start screen with a world map, name entry and color picker, plus movement, shooting, a particle system, and a chat window you can scroll and drag.
 - `amongst_server.bas`: a console server on TCP port **51512** (`maxUsers = 10`). It relays positions, chat, shots, names, colors and sizes between clients, and drops clients that stop pinging for 20 seconds (`timeout`).
+- `amongst_web.bas`: browser version for QBJS (qbjs.org). It has free play plus online play through GXS, boxgaming's hosted WebSocket relay (`Import GXS From "https://gxapi.boxgaming.co/v0/gxs.bas"`), so it doesn't use `amongst_server.bas` and can't play with native clients. GXS only answers pages served from qbjs.org, boxgaming.github.io or `localhost:8080`. Message ids are `MSG_*` constants from 1001 up. Players are identified by GXS client id, and the host turns away clients with a different `gameVersion` or when the game is full.
 - `amongst_updater.bas`: replaces the server executable with a downloaded `server_win.exe` / `server_mac` / `server_lnx` and restarts it. The server launches it when a client sends `>updateserver`.
 
 ## Build and run
