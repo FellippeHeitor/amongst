@@ -28,6 +28,7 @@ CONST net_idle = 0, net_connecting = 1, net_connected = 2
 CONST connectTimeout = 10
 CONST dataSendThreshold = .5
 CONST gameListRefresh = 5
+CONST chatLineHeight = 32 'two lines of font 16; QBJS fonts are global, not per image, so _FONTHEIGHT can be 8 here
 
 CONST windowWidth = 800
 CONST windowHeight = 600
@@ -138,7 +139,7 @@ DO
     IF chatLogImage = 0 THEN
         chatLogImage = _NEWIMAGE(windowWidth - 100, windowHeight - 100 - _FONTHEIGHT * 3, 32)
     END IF
-    chatScroll = -(_FONTHEIGHT * 2 * UBOUND(chat)) + _HEIGHT(chatLogImage)
+    chatScroll = -(chatLineHeight * UBOUND(chat)) + _HEIGHT(chatLogImage)
 
     _FONT 8
     _PRINTMODE _KEEPBACKGROUND
@@ -372,15 +373,15 @@ DO
                 _DEST chatLogImage
                 _PRINTMODE _KEEPBACKGROUND
                 chatScroll = chatScroll - mouseWheel * 15
-                IF chatScroll < -(_FONTHEIGHT * 2 * UBOUND(chat)) + _HEIGHT(chatLogImage) THEN
-                    chatScroll = -(_FONTHEIGHT * 2 * UBOUND(chat)) + _HEIGHT(chatLogImage)
+                IF chatScroll < -(chatLineHeight * UBOUND(chat)) + _HEIGHT(chatLogImage) THEN
+                    chatScroll = -(chatLineHeight * UBOUND(chat)) + _HEIGHT(chatLogImage)
                 END IF
                 IF chatScroll > 0 THEN chatScroll = 0
                 CLS , _RGBA32(0, 0, 0, 0) 'transparent background (QBJS has no _CLEARCOLOR)
                 _FONT 16
                 COLOR _RGB32(0)
                 FOR i = 1 TO UBOUND(chat)
-                    y = chatScroll + 15 + _FONTHEIGHT * ((i - 1) * 2)
+                    y = chatScroll + 15 + chatLineHeight * (i - 1)
                     IF chat(i).state THEN
                         IF y > _HEIGHT(chatLogImage) THEN EXIT FOR
                         LINE (5, y - 10)-(_WIDTH - 5, y + 18), _RGB32(255, 100), BF
@@ -395,8 +396,8 @@ DO
                     ELSE
                         IF y > 0 AND y < _HEIGHT(chatLogImage) THEN
                             chatScroll = chatScroll - y
-                            IF chatScroll < -(_FONTHEIGHT * 2 * UBOUND(chat)) + _HEIGHT(chatLogImage) THEN
-                                chatScroll = -(_FONTHEIGHT * 2 * UBOUND(chat)) + _HEIGHT(chatLogImage)
+                            IF chatScroll < -(chatLineHeight * UBOUND(chat)) + _HEIGHT(chatLogImage) THEN
+                                chatScroll = -(chatLineHeight * UBOUND(chat)) + _HEIGHT(chatLogImage)
                             END IF
                         END IF
                     END IF
@@ -1290,6 +1291,8 @@ END FUNCTION
 
 SUB shootEffect (shooter AS INTEGER, target AS INTEGER)
     DIM i AS INTEGER, radians AS SINGLE
+    'the native server shrinks whoever is hit; GXS only relays, so every client does it
+    IF player(target).size > 5 THEN player(target).size = player(target).size - 2
     addParticles "explosion", player(target).x, player(target).y, 0, 0, 0, 5, 0, _RGB32(255), .3
     addParticles "explosion", player(target).x, player(target).y, 0, 0, 0, 100, 0, colors(player(target).color).value, .3
 
