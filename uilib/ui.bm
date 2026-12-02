@@ -1,0 +1,481 @@
+'ui.bm - UI kit extracted from Amongst (2020)
+'Include this at the very end of your program. See ui.bi.
+
+'---------------------------------------------------------------- setup
+
+SUB uiInit
+    'builds the green CRT dialog frame and its scan line overlay
+    DIM i AS INTEGER, prevDest AS LONG
+    prevDest = _DEST
+
+    IF uiScanLinesImage < -1 THEN _FREEIMAGE uiScanLinesImage
+    uiScanLinesImage = _NEWIMAGE(500, 60, 32)
+    _DEST uiScanLinesImage
+    FOR i = 0 TO _HEIGHT / 2
+        LINE (3, i)-(_WIDTH - 4, i), _RGB32(0, 139, 0, uiMap(i, 0, _HEIGHT / 2, 0, 127))
+    NEXT
+    FOR i = _HEIGHT / 2 + 1 TO _HEIGHT
+        LINE (3, i)-(_WIDTH - 4, i), _RGB32(0, 139, 0, uiMap(i, _HEIGHT / 2 + 1, _HEIGHT, 127, 0))
+    NEXT
+
+    IF uiDialogImage < -1 THEN _FREEIMAGE uiDialogImage
+    uiDialogImage = _NEWIMAGE(500, 100, 32)
+    _DEST uiDialogImage
+    LINE (0, 0)-(_WIDTH - 1, _HEIGHT - 1), _RGB32(0, 180), BF
+    LINE (0, 0)-(_WIDTH - 1, _HEIGHT - 1), _RGB32(0, 139, 0), B
+    LINE (2, 2)-(_WIDTH - 3, _HEIGHT - 3), _RGB32(0, 139, 0), B
+    FOR i = 4 TO _HEIGHT - 5 STEP 3
+        LINE (3, i)-(_WIDTH - 4, i), _RGB32(0, 139, 0, 60)
+    NEXT
+
+    _DEST prevDest
+    uiLogScroll = -32000 'start the log at the newest entry
+END SUB
+
+'---------------------------------------------------------------- widgets
+
+SUB uiReset
+    REDIM ui(0) AS uiItem
+    uiClicked = 0
+    uiMouseDownOn = 0
+    uiFocus = 0
+END SUB
+
+FUNCTION uiAdd& (name$, x AS INTEGER, y AS INTEGER, w AS INTEGER, h AS INTEGER)
+    'adds a non-interactive item; set .state = -1 to make it a button
+    DIM i AS LONG
+    i = UBOUND(ui) + 1
+    REDIM _PRESERVE ui(1 TO i) AS uiItem
+    ui(i).name = name$
+    ui(i).x = x
+    ui(i).y = y
+    ui(i).w = w
+    ui(i).h = h
+    ui(i).color = _RGB32(200)
+    ui(i).fgColor = _RGB32(0)
+    uiAdd& = i
+END FUNCTION
+
+FUNCTION uiAddLabel& (name$, text$, x AS INTEGER, y AS INTEGER)
+    'a caption sized to its text, padded like the Amongst title bars.
+    'pass x = -1 to center it horizontally on the screen
+    DIM i AS LONG
+    i = uiAdd(name$, x, y, _PRINTWIDTH(text$) + 30, _FONTHEIGHT * 2)
+    ui(i).text = text$
+    IF x = -1 THEN ui(i).x = (_WIDTH - ui(i).w) / 2
+    uiAddLabel& = i
+END FUNCTION
+
+FUNCTION uiAddButton& (name$, text$, x AS INTEGER, y AS INTEGER)
+    DIM i AS LONG
+    i = uiAddLabel(name$, text$, x, y)
+    ui(i).state = -1
+    uiAddButton& = i
+END FUNCTION
+
+FUNCTION uiFind& (name$)
+    DIM i AS LONG
+    FOR i = 1 TO UBOUND(ui)
+        IF ui(i).name = name$ THEN uiFind& = i: EXIT FUNCTION
+    NEXT
+END FUNCTION
+
+FUNCTION uiGroup$ (i AS LONG)
+    'the part of an item's name before the first dot: "color.red" -> "color"
+    DIM p AS LONG
+    p = INSTR(ui(i).name, ".")
+    IF p THEN uiGroup$ = LEFT$(ui(i).name, p - 1) ELSE uiGroup$ = ui(i).name
+END FUNCTION
+
+SUB uiCheck
+    'polls the mouse, finds the item under it and detects clicks.
+    'call once per frame, then look at uiClicked / uiMouseDownOn
+    DIM i AS INTEGER
+
+    uiClicked = 0
+    uiWheel = 0
+    IF _MOUSEINPUT THEN
+        uiWheel = uiWheel + _MOUSEWHEEL
+        IF _MOUSEBUTTON(1) = uiMB1 AND _MOUSEBUTTON(2) = uiMB2 THEN
+            'drain the queue while nothing changes, keeping wheel steps
+            DO WHILE _MOUSEINPUT
+                uiWheel = uiWheel + _MOUSEWHEEL
+                IF NOT (_MOUSEBUTTON(1) = uiMB1 AND _MOUSEBUTTON(2) = uiMB2) THEN EXIT DO
+            LOOP
+        END IF
+        uiMB1 = _MOUSEBUTTON(1)
+        uiMB2 = _MOUSEBUTTON(2)
+        uiMouseX = _MOUSEX
+        uiMouseY = _MOUSEY
+    END IF
+
+    uiFocus = 0
+    FOR i = UBOUND(ui) TO 1 STEP -1
+        IF ui(i).state AND uiInside(i, uiMouseX, uiMouseY) THEN
+            uiFocus = i
+            EXIT FOR
+        END IF
+    NEXT
+
+    IF uiMB1 THEN
+        IF NOT uiMouseDown THEN
+            uiMouseDownOn = uiFocus
+            uiMouseDown = -1
+            uiMouseDownX = uiMouseX
+            uiMouseDownY = uiMouseY
+        END IF
+    ELSE
+        IF uiMouseDown THEN
+            'only a release over the same item counts, so dragging away cancels
+            IF uiMouseDownOn > 0 AND uiMouseDownOn = uiFocus THEN uiClicked = -1
+        END IF
+        uiMouseDown = 0
+    END IF
+END SUB
+
+FUNCTION uiInside%% (i AS LONG, x AS INTEGER, y AS INTEGER)
+    uiInside%% = x > ui(i).x AND x < ui(i).x + ui(i).w AND y > ui(i).y AND y < ui(i).y + ui(i).h
+END FUNCTION
+
+SUB uiDisplay
+    'draws every item in order; the hovered one goes last so it lifts above
+    DIM i AS INTEGER
+    FOR i = 1 TO UBOUND(ui)
+        IF i <> uiFocus THEN uiDrawItem i
+    NEXT
+    IF uiFocus THEN uiDrawItem uiFocus
+END SUB
+
+SUB uiDrawItem (i AS INTEGER)
+    CONST hoverIntensity = 30
+    DIM x AS INTEGER, y AS INTEGER, lift AS INTEGER
+    DIM c AS _UNSIGNED LONG
+
+    lift = ABS(i = uiFocus AND ui(i).state <> 0)
+
+    'shadow
+    IF ui(i).state THEN
+        LINE (ui(i).x + 4, ui(i).y + 4)-STEP(ui(i).w - 1 + lift * 4, ui(i).h - 1 + lift * 4), _RGB32(0, 50), BF
+    END IF
+
+    'surface
+    IF lift THEN
+        c = ui(i).color
+        c = _RGBA32(_RED32(c) + hoverIntensity, _GREEN32(c) + hoverIntensity, _BLUE32(c) + hoverIntensity, _ALPHA32(c))
+        LINE (ui(i).x - 2, ui(i).y - 2)-STEP(ui(i).w - 1 + 4, ui(i).h - 1 + 4), c, BF
+    ELSE
+        LINE (ui(i).x, ui(i).y)-STEP(ui(i).w - 1, ui(i).h - 1), ui(i).color, BF
+    END IF
+
+    'custom image
+    IF ui(i).handle < -1 THEN _PUTIMAGE (ui(i).x, ui(i).y), ui(i).handle
+
+    'caption
+    IF LEN(ui(i).text) THEN
+        x = ui(i).x + ((ui(i).w - _PRINTWIDTH(ui(i).text)) / 2)
+        y = ui(i).y + ((ui(i).h - _FONTHEIGHT) / 2)
+        IF lift THEN
+            COLOR _RGB32(0, 50)
+            _PRINTSTRING (x + 2, y + 2), ui(i).text
+        END IF
+        COLOR ui(i).fgColor
+        _PRINTSTRING (x, y), ui(i).text
+    END IF
+
+    'notification dot
+    IF ui(i).badge THEN
+        uiCircleFill ui(i).x, ui(i).y, 8, _RGB32(0)
+        uiCircleFill ui(i).x, ui(i).y, 5, _RGB32(205, 6, 0)
+    END IF
+END SUB
+
+'---------------------------------------------------------------- text input
+
+SUB uiEditText (text$, k$, maxLen AS INTEGER)
+    'feeds one INKEY$ result into text$. Handles printable characters,
+    'Backspace, Esc (clears) and Ctrl+V. Enter is left to the caller.
+    'maxLen = 0 means no limit
+    SELECT CASE k$
+        CASE CHR$(22) 'ctrl+v
+            text$ = text$ + _CLIPBOARD$
+        CASE CHR$(8)
+            IF LEN(text$) THEN text$ = LEFT$(text$, LEN(text$) - 1)
+        CASE CHR$(27)
+            text$ = ""
+        CASE " " TO "~"
+            IF LEN(k$) = 1 THEN text$ = text$ + k$
+    END SELECT
+    IF maxLen > 0 AND LEN(text$) > maxLen THEN text$ = LEFT$(text$, maxLen)
+END SUB
+
+FUNCTION uiCursorBlink$
+    STATIC lastBlink AS SINGLE
+    IF uiElapsed(lastBlink) < .5 THEN uiCursorBlink$ = "_" ELSE uiCursorBlink$ = " "
+    IF uiElapsed(lastBlink) > 1 THEN lastBlink = TIMER
+END FUNCTION
+
+'---------------------------------------------------------------- dialogs
+
+SUB uiDrawDialogBox
+    'the CRT frame with a scan line sweeping down, centered on the screen
+    STATIC scanY AS SINGLE
+    CONST scanLinesSpeed = .5
+    DIM dx AS INTEGER, dy AS INTEGER
+
+    dx = (_WIDTH - _WIDTH(uiDialogImage)) / 2
+    dy = (_HEIGHT - _HEIGHT(uiDialogImage)) / 2
+    _PUTIMAGE (dx, dy), uiDialogImage
+
+    scanY = scanY + scanLinesSpeed
+    IF scanY > _HEIGHT(uiDialogImage) THEN scanY = -_HEIGHT(uiScanLinesImage)
+    IF scanY < 0 THEN
+        _PUTIMAGE (dx, dy), uiScanLinesImage, , (0, ABS(scanY))-STEP(_WIDTH(uiScanLinesImage) - 1, _HEIGHT(uiScanLinesImage) - 1)
+    ELSEIF scanY > _HEIGHT(uiDialogImage) - _HEIGHT(uiScanLinesImage) THEN
+        _PUTIMAGE (dx, scanY + dy), uiScanLinesImage, , (0, 0)-STEP(_WIDTH(uiScanLinesImage) - 1, _HEIGHT(uiDialogImage) - scanY)
+    ELSE
+        _PUTIMAGE (dx, scanY + dy), uiScanLinesImage
+    END IF
+END SUB
+
+SUB uiDialog (__text$)
+    'up to 4 centered lines; separate them with CHR$(10) or a literal \n
+    CONST maxLines = 4
+    STATIC prevText$, lines$(1 TO 4), totalLines AS INTEGER
+    DIM text$, i AS INTEGER, p AS INTEGER, prevColor AS _UNSIGNED LONG
+
+    text$ = uiStrReplace$(__text$, "\n", CHR$(10))
+    IF text$ <> prevText$ THEN
+        prevText$ = text$
+        totalLines = 0
+        DO
+            p = INSTR(text$, CHR$(10))
+            totalLines = totalLines + 1
+            IF p THEN
+                lines$(totalLines) = LEFT$(text$, p - 1)
+                text$ = MID$(text$, p + 1)
+            ELSE
+                lines$(totalLines) = text$
+            END IF
+        LOOP WHILE p > 0 AND totalLines < maxLines
+    END IF
+
+    uiDrawDialogBox
+    prevColor = _DEFAULTCOLOR
+    COLOR _RGB32(255)
+    FOR i = 1 TO totalLines
+        _PRINTSTRING ((_WIDTH - _PRINTWIDTH(lines$(i))) / 2, (_HEIGHT / 2) - ((_FONTHEIGHT * totalLines) / 2) + ((i - 1) * _FONTHEIGHT)), lines$(i)
+    NEXT
+    COLOR prevColor
+END SUB
+
+SUB uiProgress (text$, value AS SINGLE, max AS SINGLE)
+    'dialog with a 20-cell text progress bar under the message
+    DIM v AS SINGLE, filled AS INTEGER, bar$, prevColor AS _UNSIGNED LONG
+
+    v = value
+    IF v < 0 THEN v = 0
+    IF v > max THEN v = max
+    filled = uiMap(v, 0, max, 0, 20)
+    bar$ = "[" + STRING$(filled, 254) + STRING$(20 - filled, 250) + "]"
+
+    uiDrawDialogBox
+    prevColor = _DEFAULTCOLOR
+    COLOR _RGB32(255)
+    _PRINTSTRING ((_WIDTH - _PRINTWIDTH(text$)) / 2, (_HEIGHT - _FONTHEIGHT) / 2 - _FONTHEIGHT / 2), text$
+    _PRINTSTRING ((_WIDTH - _PRINTWIDTH(bar$)) / 2, (_HEIGHT - _FONTHEIGHT) / 2 + _FONTHEIGHT / 2), bar$
+    COLOR prevColor
+END SUB
+
+SUB uiSetError (text$, duration AS SINGLE)
+    'queues a dialog that uiShowError draws for `duration` seconds
+    uiError.text = text$
+    uiError.state = -1
+    uiError.start = TIMER
+    uiError.duration = duration
+END SUB
+
+SUB uiShowError
+    IF uiError.state THEN
+        uiDialog uiError.text
+        IF uiElapsed(uiError.start) > uiError.duration THEN uiError.state = 0
+    END IF
+END SUB
+
+'---------------------------------------------------------------- warnings
+
+SUB uiAddWarning (text$, c AS _UNSIGNED LONG)
+    'short line that disappears after 2.5 seconds
+    DIM i AS INTEGER
+    FOR i = 1 TO UBOUND(uiWarning)
+        IF uiWarning(i).state = 0 THEN
+            uiWarning(i).state = -1
+            uiWarning(i).text = text$
+            uiWarning(i).color = c
+            uiWarning(i).start = TIMER
+            EXIT FOR
+        END IF
+    NEXT
+END SUB
+
+SUB uiShowWarnings (x AS INTEGER, y AS INTEGER)
+    DIM i AS INTEGER
+    FOR i = 1 TO UBOUND(uiWarning)
+        IF uiWarning(i).state THEN
+            COLOR _RGB32(0)
+            _PRINTSTRING (x + 1, y + 1 + _FONTHEIGHT * (i - 1)), uiWarning(i).text
+            COLOR uiWarning(i).color
+            _PRINTSTRING (x, y + _FONTHEIGHT * (i - 1)), uiWarning(i).text
+            IF uiElapsed(uiWarning(i).start) > 2.5 THEN uiWarning(i).state = 0
+        END IF
+    NEXT
+END SUB
+
+'---------------------------------------------------------------- log
+
+SUB uiLogAdd (author$, text$, c AS _UNSIGNED LONG, mine AS _BYTE)
+    'newest entry goes to the bottom; the oldest one falls off the top
+    DIM i AS INTEGER
+    FOR i = 2 TO UBOUND(uiLog)
+        SWAP uiLog(i), uiLog(i - 1)
+    NEXT
+    i = UBOUND(uiLog)
+    uiLog(i).state = -1
+    uiLog(i).author = author$
+    uiLog(i).text = text$
+    uiLog(i).color = c
+    uiLog(i).mine = mine
+END SUB
+
+SUB uiLogClear
+    DIM i AS INTEGER
+    FOR i = 1 TO UBOUND(uiLog)
+        uiLog(i).state = 0
+    NEXT
+    uiLogScroll = -32000
+END SUB
+
+SUB uiLogDraw (x AS INTEGER, y AS INTEGER, w AS INTEGER, h AS INTEGER)
+    'chat-style panel: author in the 8px font over the message in the
+    '16px font. Scrolls with the wheel or by dragging with the mouse
+    CONST rowH = 32
+    DIM i AS INTEGER, n AS INTEGER, ty AS INTEGER, tx AS INTEGER
+    DIM minS AS INTEGER, maxS AS INTEGER, t$, prevDest AS LONG
+
+    LINE (x, y)-STEP(w - 1, h - 1), _RGB32(0, 150), BF
+    LINE (x, y)-STEP(w - 1, h - 1), _RGB32(0), B
+
+    'input
+    IF uiMouseX > x AND uiMouseX < x + w AND uiMouseY > y AND uiMouseY < y + h THEN
+        uiLogScroll = uiLogScroll - uiWheel * 15
+    END IF
+    IF uiMouseDown THEN
+        IF uiMouseDownX > x AND uiMouseDownX < x + w AND uiMouseDownY > y AND uiMouseDownY < y + h THEN
+            uiLogScroll = uiLogScroll - (uiMouseDownY - uiMouseY)
+            uiMouseDownY = uiMouseY
+        END IF
+    END IF
+
+    'keep the bottom entry at the bottom and the top entry at the top
+    FOR i = 1 TO UBOUND(uiLog)
+        IF uiLog(i).state THEN n = n + 1
+    NEXT
+    minS = h - rowH * UBOUND(uiLog)
+    maxS = -rowH * (UBOUND(uiLog) - n)
+    IF maxS < minS THEN maxS = minS
+    IF uiLogScroll < minS THEN uiLogScroll = minS
+    IF uiLogScroll > maxS THEN uiLogScroll = maxS
+
+    IF uiLogImage = 0 THEN
+        uiLogImage = _NEWIMAGE(w, h, 32)
+    ELSEIF _WIDTH(uiLogImage) <> w OR _HEIGHT(uiLogImage) <> h THEN
+        _FREEIMAGE uiLogImage
+        uiLogImage = _NEWIMAGE(w, h, 32)
+    END IF
+
+    prevDest = _DEST
+    _DEST uiLogImage
+    CLS , _RGBA32(0, 0, 0, 0)
+    _PRINTMODE _KEEPBACKGROUND
+    FOR i = UBOUND(uiLog) - n + 1 TO UBOUND(uiLog)
+        ty = uiLogScroll + 15 + rowH * (i - 1)
+        IF ty + 18 < 0 THEN _CONTINUE
+        IF ty - 10 > h THEN EXIT FOR
+        LINE (5, ty - 10)-(w - 5, ty + 18), _RGB32(255, 100), BF
+
+        _FONT 8
+        tx = 10
+        IF uiLog(i).mine THEN tx = w - 10 - _PRINTWIDTH(uiLog(i).author)
+        uiPrintOutline tx, ty - 8, uiLog(i).author, uiLog(i).color, _RGB32(0)
+
+        _FONT 16
+        t$ = LEFT$(uiLog(i).text, (w - 20) \ _FONTWIDTH)
+        tx = 10
+        IF uiLog(i).mine THEN tx = w - 10 - _PRINTWIDTH(t$)
+        uiPrintOutline tx, ty, t$, _RGB32(255), _RGB32(0)
+    NEXT
+    _DEST prevDest
+    _PUTIMAGE (x, y), uiLogImage
+END SUB
+
+'---------------------------------------------------------------- helpers
+
+SUB uiPrintOutline (x AS INTEGER, y AS INTEGER, text$, fg AS _UNSIGNED LONG, bg AS _UNSIGNED LONG)
+    DIM hx AS INTEGER, hy AS INTEGER
+    COLOR bg
+    FOR hx = -1 TO 1 STEP 2
+        FOR hy = -1 TO 1 STEP 2
+            _PRINTSTRING (x + hx, y + hy), text$
+        NEXT
+    NEXT
+    COLOR fg
+    _PRINTSTRING (x, y), text$
+END SUB
+
+SUB uiCircleFill (CX AS INTEGER, CY AS INTEGER, R AS INTEGER, C AS _UNSIGNED LONG)
+    DIM Radius AS INTEGER, RadiusError AS INTEGER
+    DIM X AS INTEGER, Y AS INTEGER
+    Radius = ABS(R)
+    RadiusError = -Radius
+    X = Radius
+    Y = 0
+    IF Radius = 0 THEN PSET (CX, CY), C: EXIT SUB
+    LINE (CX - X, CY)-(CX + X, CY), C, BF
+    WHILE X > Y
+        RadiusError = RadiusError + Y * 2 + 1
+        IF RadiusError >= 0 THEN
+            IF X <> Y + 1 THEN
+                LINE (CX - Y, CY - X)-(CX + Y, CY - X), C, BF
+                LINE (CX - Y, CY + X)-(CX + Y, CY + X), C, BF
+            END IF
+            X = X - 1
+            RadiusError = RadiusError - X * 2
+        END IF
+        Y = Y + 1
+        LINE (CX - X, CY - Y)-(CX + X, CY - Y), C, BF
+        LINE (CX - X, CY + Y)-(CX + X, CY + Y), C, BF
+    WEND
+END SUB
+
+FUNCTION uiMap! (value!, minRange!, maxRange!, newMinRange!, newMaxRange!)
+    uiMap! = ((value! - minRange!) / (maxRange! - minRange!)) * (newMaxRange! - newMinRange!) + newMinRange!
+END FUNCTION
+
+FUNCTION uiElapsed! (startTime!)
+    IF startTime! > TIMER THEN startTime! = startTime! - 86400
+    uiElapsed! = TIMER - startTime!
+END FUNCTION
+
+FUNCTION uiStrReplace$ (myString$, find$, replaceWith$) 'not case sensitive
+    DIM a$, b$, basei AS LONG, i AS LONG
+    IF LEN(myString$) = 0 THEN EXIT FUNCTION
+    a$ = myString$
+    b$ = LCASE$(find$)
+    basei = 1
+    i = INSTR(basei, LCASE$(a$), b$)
+    DO WHILE i
+        a$ = LEFT$(a$, i - 1) + replaceWith$ + RIGHT$(a$, LEN(a$) - i - LEN(b$) + 1)
+        basei = i + LEN(replaceWith$)
+        i = INSTR(basei, LCASE$(a$), b$)
+    LOOP
+    uiStrReplace$ = a$
+END FUNCTION

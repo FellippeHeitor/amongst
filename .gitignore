@@ -2,3 +2,5 @@ amongst
 amongst_server
 amongst_server_start.command
 amongst_start.command
+uilib/ui_demo
+uilib/ui_demo_start.command
